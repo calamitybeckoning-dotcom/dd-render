@@ -1,0 +1,94 @@
+name: pyrender
+on:
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: "Encrypted bundle file in the repo"
+        required: true
+        default: "ep05.bin"
+      ranges:
+        description: "Frame ranges, one job each, e.g. 0-2139,2140-4279"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.p.outputs.matrix }}
+    steps:
+      - id: p
+        env:
+          RANGES: ${{ inputs.ranges }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, json
+          parts = [p.strip() for p in os.environ["RANGES"].split(",") if p.strip()]
+          print("matrix=" + json.dumps([{"id": i, "range": p} for i, p in enumerate(parts)]))
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tools
+        timeout-minutes: 20
+        run: |
+          OPT="-o DPkg::Lock::Timeout=60 -o Acquire::Retries=3 -o Acquire::http::Timeout=30"
+          for i in 1 2 3; do
+            if timeout 150 sudo apt-get $OPT update -y && timeout 360 sudo apt-get $OPT install -y --no-install-recommends ffmpeg libgl1 libegl1 libfontconfig1; then break; fi
+            echo "apt try $i failed"; sudo pkill -9 -x apt-get || true; sudo dpkg --configure -a || true; sleep 5
+            [ "$i" = 3 ] && exit 1
+          done
+          pip install -q skia-python==144.1 fonttools==4.69.1 numpy > install.log 2>&1 || { echo "pip failed"; exit 1; }
+      - name: Open the bundle
+        env:
+          SCENE_KEY: ${{ secrets.SCENE_KEY }}
+          BUNDLE: ${{ inputs.bundle }}
+        run: |
+          mkdir -p work
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY -in "$BUNDLE" | tar xz -C work
+          echo "bundle opened"
+      - name: Render
+        env:
+          RANGE: ${{ matrix.range }}
+        run: |
+          mkdir -p pack
+          echo "cores: $(nproc)"
+          A=${RANGE%-*}; B=${RANGE#*-}
+          set +e
+          python work/rr.py "$A" "$B" "$GITHUB_WORKSPACE/pack/chunk.mp4" > render.log 2>&1
+          RC=$?
+          set -e
+          grep -E '^\[(seg|done)\]' render.log | sed -E 's/[^][0-9a-z. s-]//g' || true
+          exit $RC
+      - name: Seal the results
+        if: always()
+        env:
+          SCENE_KEY: ${{ secrets.SCENE_KEY }}
+          ID: ${{ matrix.id }}
+          RANGE: ${{ matrix.range }}
+        run: |
+          mkdir -p out pack
+          cp render.log install.log pack/ 2>/dev/null || true
+          printf 'id=%s\nrange=%s\n' "$ID" "$RANGE" > pack/meta.txt
+          tar cf - -C pack . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:SCENE_KEY -out "out/sealed-$ID.enc"
+          ls -la out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sealed-${{ matrix.id }}
+          path: out
+          retention-days: 3
+          compression-level: 0

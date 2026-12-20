@@ -51,7 +51,7 @@ jobs:
             echo "apt try $i failed"; sudo pkill -9 -x apt-get || true; sudo dpkg --configure -a || true; sleep 5
             [ "$i" = 3 ] && exit 1
           done
-          pip install -q skia-python==144.1 fonttools==4.69.1 numpy > install.log 2>&1 || { echo "pip failed"; exit 1; }
+          pip install -q skia-python==144.1 fonttools==4.69.1 numpy pillow==13.0.0 > install.log 2>&1 || { echo "pip failed"; exit 1; }
       - name: Open the bundle
         env:
           SCENE_KEY: ${{ secrets.SCENE_KEY }}
